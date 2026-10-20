@@ -7,7 +7,9 @@ branding:
 
 inputs:
   plugins:
-    description: Specify SF CLI plugins to be installed, e.g. "['@salesforce/plugin-packaging','sfdx-git-delta']".
+    description: >
+      SF CLI plugins to be installed, as a comma-separated or multi-line list, e.g. "@salesforce/plugin-packaging,sfdx-git-delta".
+      The JSON array notation "['@salesforce/plugin-packaging','sfdx-git-delta']" is still supported.
     required: false
   version:
     description: Specify SF CLI version to be installed, e.g. "2.32.8".
@@ -46,22 +48,75 @@ runs:
       if: ${{ inputs.plugins }}
       shell: bash
       env:
-        PLUGINS: ${{ inputs.plugins && join(fromJSON(inputs.plugins), ' ') || '' }}
+        PLUGINS: ${{ inputs.plugins }}
       run: |
         set -euo pipefail
 
-        echo "Installing SF CLI plugins: $PLUGINS"
+        trim() {
+          local s="$1"
+          s="${s#"${s%%[![:space:]]*}"}"
+          s="${s%"${s##*[![:space:]]}"}"
+          printf '%s' "$s"
+        }
 
-        for plugin in $PLUGINS; do
+        # Splits a comma- or newline-separated input into the global SPLIT array
+        # and trims the surrounding whitespace, so that all notations work:
+        #   plugins: 'sfdx-git-delta,@salesforce/plugin-packaging'
+        #   plugins: |
+        #     sfdx-git-delta
+        #     @salesforce/plugin-packaging
+        #   plugins: "['sfdx-git-delta','@salesforce/plugin-packaging']"
+        # The JSON array notation is kept for backwards compatibility: without
+        # its brackets and quotes it is nothing but a comma-separated list.
+        split_list() {
+          SPLIT=()
+          local raw item
+          raw="$(trim "$1")"
+          if [[ "$raw" == \[*\] ]]; then
+            raw="${raw#\[}"
+            raw="${raw%\]}"
+          fi
+          raw="${raw//,/$'\n'}"
+          while IFS= read -r item; do
+            item="$(trim "$item")"
+            if [[ "$item" == \"*\" || "$item" == \'*\' ]]; then
+              item="$(trim "${item:1:${#item}-2}")"
+            fi
+            if [[ -n "$item" ]]; then
+              SPLIT+=("$item")
+            fi
+          done <<< "$raw"
+        }
+
+        split_list "$PLUGINS"
+        plugins=(${SPLIT[@]+"${SPLIT[@]}"})
+
+        # Plugin names, npm specs and git URLs never contain whitespace, quotes
+        # or brackets - leftovers point to a malformed input notation.
+        for plugin in ${plugins[@]+"${plugins[@]}"}; do
+          if [[ "$plugin" == *[[:space:]\"\'\[\]]* ]]; then
+            echo "::error title=Invalid plugins input::Could not parse plugin \"$plugin\". Use a comma-separated string, a multi-line block or a JSON array, e.g. 'sfdx-git-delta,@salesforce/plugin-packaging'."
+            exit 1
+          fi
+        done
+
+        if [[ ${#plugins[@]} -eq 0 ]]; then
+          echo "No SF CLI plugins specified, skipping installation."
+          exit 0
+        fi
+
+        echo "Installing SF CLI plugins: ${plugins[*]}"
+
+        for plugin in "${plugins[@]}"; do
           echo "Installing plugin $plugin..."
           echo y | sf plugins install "$plugin"
         done
 
         sf plugins
 
-        echo "✅ Installed SF CLI plugins: $PLUGINS"
+        echo "✅ Installed SF CLI plugins: ${plugins[*]}"
 
-        echo "plugins=$PLUGINS" >> "$GITHUB_OUTPUT"
+        echo "plugins=${plugins[*]}" >> "$GITHUB_OUTPUT"
     - name: Write job summary
       if: ${{ inputs.step-summary == 'true' }}
       shell: bash
@@ -77,8 +132,9 @@ runs:
           echo ""
           echo "- **Version:** \`$CLI_VERSION\`"
           if [[ -n "$PLUGINS" ]]; then
+            read -ra plugins <<< "$PLUGINS"
             echo "- **Plugins:**"
-            for plugin in $PLUGINS; do
+            for plugin in "${plugins[@]}"; do
               echo "  - \`$plugin\`"
             done
           fi
